@@ -1,0 +1,66 @@
+name: GA6 night chart watcher
+
+on:
+  schedule:
+    - cron: "7 * * * *"   # every hour; runs queue up so one is always watching
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ga6-night-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      GA6_EMAIL: ${{ secrets.GA6_EMAIL }}
+      GA6_QUIZSIGN: ${{ secrets.GA6_QUIZSIGN }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GA6_MAX_MINUTES: "340"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Hide encoded forms of the sign-in in logs
+        run: |
+          python3 - <<'PY'
+          import os, urllib.parse as u
+          for v in (os.environ.get("GA6_QUIZSIGN", ""), os.environ.get("GA6_EMAIL", "")):
+              for x in {v, u.quote(v, safe=""), u.quote_plus(v)}:
+                  if x: print(f"::add-mask::{x}")
+          PY
+
+      - name: Check secrets
+        run: |
+          [ -n "$GA6_EMAIL" ] && [ -n "$GA6_QUIZSIGN" ] || { echo "Missing GA6_EMAIL / GA6_QUIZSIGN secrets"; exit 1; }
+          [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || [ -n "$ANTHROPIC_API_KEY" ] || { echo "Missing CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY secret"; exit 1; }
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Claude Code
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Prepare work folder
+        run: |
+          W="$RUNNER_TEMP/ga6"
+          mkdir -p "$W"
+          cp agent/ga6.py agent/watcher.py agent/AGENT_TASK.md "$W/"
+          ln -s "$GITHUB_WORKSPACE" "$W/repo"
+          git config user.name "$GITHUB_REPOSITORY_OWNER"
+          git config user.email "$GITHUB_REPOSITORY_OWNER@users.noreply.github.com"
+
+      - name: Watch for the chart (and solve it when it opens)
+        working-directory: ${{ runner.temp }}/ga6
+        run: |
+          [ -z "$ANTHROPIC_API_KEY" ] && unset ANTHROPIC_API_KEY
+          [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] && unset CLAUDE_CODE_OAUTH_TOKEN
+          # Playwright installs in the background so polling starts immediately.
+          ( pip install -q playwright beautifulsoup4 && python3 -m playwright install --with-deps chromium && echo PLAYWRIGHT-READY ) > pw.log 2>&1 &
+          python3 watcher.py --ci
